@@ -111,16 +111,16 @@ export function Admin() {
 
   // Flag likely catalog issues for review without modifying published metadata.
   const needsMetadataReview = (song: SongWithAlbum) =>
-    !song.artist_name.trim() ||
-    song.artist_name.trim().toLowerCase() === 'unknown artist' ||
-    /\(\d+\)$|\.(mp3|wav|flac)$|_/.test(song.title)
+    !(song.artist_name ?? '').trim() ||
+    (song.artist_name ?? '').trim().toLowerCase() === 'unknown artist' ||
+    /\(\d+\)$|\.(mp3|wav|flac)$|_/.test(song.title ?? '')
 
   const query = searchQuery.trim().toLocaleLowerCase()
   const filteredSongs = songs?.filter((song) => {
     if (reviewOnly && !needsMetadataReview(song)) return false
     if (!query) return true
     return [song.title, song.artist_name, song.album?.title ?? 'Singles', song.genre]
-      .some((value) => value.toLocaleLowerCase().includes(query))
+      .some((value) => (value ?? '').toLocaleLowerCase().includes(query))
   })
 
   const handleExport = async () => {
