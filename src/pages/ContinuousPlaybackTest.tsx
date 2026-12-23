@@ -59,6 +59,92 @@ async function readMp3(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
   return joined.buffer
 }
 
+// Frame-aligned test excerpts keep the MSE buffer well under the full-track
+// quota observed on Android. Supports ordinary MPEG-1/2/2.5 Layer III (including
+// VBR); rejects unsupported/free-format or broken streams rather than guessing.
+type Mp3Frame = { offset: number; length: number; seconds: number; sampleRate: number; channels: number; version: number }
+const MPEG1_L3_KBPS = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+const MPEG2_L3_KBPS = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+const BASE_RATES = [44100, 48000, 32000]
+const MAX_CLIP_BYTES = 2 * 1024 * 1024
+
+function parseMp3Frame(bytes: Uint8Array, offset: number): Mp3Frame | null {
+  if (offset < 0 || offset + 4 > bytes.length || bytes[offset] !== 0xff || (bytes[offset + 1] & 0xe0) !== 0xe0) return null
+  const version = (bytes[offset + 1] >> 3) & 3
+  const layer = (bytes[offset + 1] >> 1) & 3
+  const bitrateIndex = bytes[offset + 2] >> 4
+  const rateIndex = (bytes[offset + 2] >> 2) & 3
+  if (version === 1 || layer !== 1 || bitrateIndex === 0 || bitrateIndex === 15 || rateIndex === 3) return null
+  const mpeg1 = version === 3
+  const kbps = (mpeg1 ? MPEG1_L3_KBPS : MPEG2_L3_KBPS)[bitrateIndex]
+  const sampleRate = BASE_RATES[rateIndex] / (mpeg1 ? 1 : version === 2 ? 2 : 4)
+  const samples = mpeg1 ? 1152 : 576
+  const length = Math.floor((mpeg1 ? 144 : 72) * kbps * 1000 / sampleRate) + ((bytes[offset + 2] >> 1) & 1)
+  if (length < 4 || offset + length > bytes.length) return null
+  return { offset, length, seconds: samples / sampleRate, sampleRate, channels: (bytes[offset + 3] >> 6) === 3 ? 1 : 2, version }
+}
+
+function sameMp3Config(a: Mp3Frame, b: Mp3Frame) {
+  return a.sampleRate === b.sampleRate && a.channels === b.channels && a.version === b.version
+}
+
+function id3End(bytes: Uint8Array) {
+  if (bytes.length < 10 || bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return 0
+  const sizeBytes = bytes.subarray(6, 10)
+  if (sizeBytes.some(value => value > 127)) throw new Error('Invalid MP3 metadata size')
+  const size = (sizeBytes[0] << 21) | (sizeBytes[1] << 14) | (sizeBytes[2] << 7) | sizeBytes[3]
+  const footer = bytes[3] === 4 && (bytes[5] & 0x10) !== 0 ? 10 : 0
+  const end = 10 + size + footer
+  if (end >= bytes.length) throw new Error('MP3 metadata exceeds the file')
+  return end
+}
+
+function clipMp3(input: ArrayBuffer, direction: 'head' | 'tail', seconds: number) {
+  const bytes = new Uint8Array(input)
+  const minimum = id3End(bytes)
+  let begin = -1
+  // Require two consecutive compatible frames before trusting the first sync word.
+  for (let pos = minimum; pos < Math.min(bytes.length - 4, minimum + 4096); pos++) {
+    const first = parseMp3Frame(bytes, pos)
+    if (!first) continue
+    const next = parseMp3Frame(bytes, pos + first.length)
+    if (next && sameMp3Config(first, next)) { begin = pos; break }
+  }
+  if (begin < 0) throw new Error('MP3 frame format not supported by the clip test')
+  const frames: Mp3Frame[] = []
+  let offset = begin
+  let duration = 0
+  while (offset < bytes.length) {
+    const frame = parseMp3Frame(bytes, offset)
+    if (!frame) {
+      const marker = String.fromCharCode(...bytes.subarray(offset, offset + 8))
+      const trailing = bytes.subarray(offset)
+      if (marker.startsWith('TAG') || marker.startsWith('APETAGEX') || trailing.every(value => value === 0)) break
+      throw new Error('Unexpected non-audio data inside MP3 frames')
+    }
+    if (frames.length && !sameMp3Config(frames[0], frame)) throw new Error('MP3 changes audio format mid-track')
+    frames.push(frame)
+    offset += frame.length
+    duration += frame.seconds
+  }
+  if (duration < seconds) throw new Error('MP3 is too short for the requested test clip')
+  let start = 0
+  let finish = frames.length
+  let clipSeconds = 0
+  if (direction === 'tail') {
+    start = finish
+    while (start > 0 && clipSeconds < seconds) clipSeconds += frames[--start].seconds
+  } else {
+    finish = 0
+    while (finish < frames.length && clipSeconds < seconds) clipSeconds += frames[finish++].seconds
+  }
+  const first = frames[start]
+  const last = frames[finish - 1]
+  const data = bytes.slice(first.offset, last.offset + last.length).buffer
+  if (data.byteLength > MAX_CLIP_BYTES) throw new Error('MP3 clip exceeds the browser test buffer budget')
+  return { data, seconds: clipSeconds, format: first, fullSeconds: duration }
+}
+
 function bufferedEnd(ranges: TimeRanges) {
   if (!ranges.length) throw new Error('No audio data was buffered')
   return ranges.end(ranges.length - 1)
@@ -85,7 +171,7 @@ export function ContinuousPlaybackTest() {
   const [tracks, setTracks] = useState<string[]>([])
   const [boundary, setBoundary] = useState(0)
   const [report, setReport] = useState('')
-  const fullReport = () => ['GigaMusic Android diagnostics v3 — continuous MP3 stream', ...reportRef.current.map(entry => JSON.stringify(entry))].join('\n')
+  const fullReport = () => ['GigaMusic Android diagnostics v4 — short continuous MP3 clips', ...reportRef.current.map(entry => JSON.stringify(entry))].join('\n')
 
   function record(event: string, extra: Record<string, unknown> = {}) {
     const audio = audioRef.current
@@ -167,21 +253,24 @@ export function ContinuousPlaybackTest() {
       await waitForEvent(source, 'sourceopen', ['sourceclose'], signal, () => { audio.src = urlRef.current!; audio.load() })
       const sb = source.addSourceBuffer(MIME)
       sb.mode = 'sequence'
-      setMessage('Preparing the first song…')
+      setMessage('Preparing the end of the first song…')
       const firstBytes = await readMp3(getPublicAudioUrl(first.audio_storage_path), signal)
-      await waitForEvent(sb, 'updateend', ['error', 'abort'], signal, () => sb.appendBuffer(firstBytes))
+      const firstClip = clipMp3(firstBytes, 'tail', 40)
+      await waitForEvent(sb, 'updateend', ['error', 'abort'], signal, () => sb.appendBuffer(firstClip.data))
       const firstEnd = bufferedEnd(sb.buffered)
       if (firstEnd < 30) throw new Error('First song is too short for this test')
       boundaryRef.current = firstEnd
       setBoundary(firstEnd)
-      record('first song appended', { songId: first.id, bytes: firstBytes.byteLength, firstEnd: round(firstEnd) })
-      setMessage('Preparing the second song in the same stream…')
+      record('first song tail clip appended', { songId: first.id, bytes: firstClip.data.byteLength, originalBytes: firstBytes.byteLength, firstEnd: round(firstEnd), clipSeconds: round(firstClip.seconds) })
+      setMessage('Preparing the beginning of the second song in the same stream…')
       const secondBytes = await readMp3(getPublicAudioUrl(second.audio_storage_path), signal)
-      await waitForEvent(sb, 'updateend', ['error', 'abort'], signal, () => sb.appendBuffer(secondBytes))
+      const secondClip = clipMp3(secondBytes, 'head', 45)
+      if (!sameMp3Config(firstClip.format, secondClip.format)) throw new Error('The two test MP3 recordings use different audio formats')
+      await waitForEvent(sb, 'updateend', ['error', 'abort'], signal, () => sb.appendBuffer(secondClip.data))
       const total = bufferedEnd(sb.buffered)
       if (total < firstEnd + 20 || !spansBoundary(sb.buffered, firstEnd)) throw new Error('The audio timeline is not continuous across the test boundary')
       source.endOfStream()
-      record('both songs prepared in single stream', { songId: second.id, bytes: secondBytes.byteLength, total: round(total) })
+      record('both song clips prepared in single stream', { songId: second.id, bytes: secondClip.data.byteLength, originalBytes: secondBytes.byteLength, combinedBytes: firstClip.data.byteLength + secondClip.data.byteLength, total: round(total) })
       setReady(true)
       setMessage('Ready. Play from 25 seconds before the first song ends, then lock your phone.')
     } catch (error) {
@@ -221,7 +310,7 @@ export function ContinuousPlaybackTest() {
     <main className="mx-auto max-w-xl p-6 pt-12 text-[#F3F1FF]">
       <p className="font-mono text-sm text-aurora-teal">GigaMusic.org</p>
       <h1 className="my-3 font-display text-3xl font-bold">Continuous audio test</h1>
-      <p className="mb-6 text-sm leading-6 text-[#AAA5C9]">Two songs, one audio stream. This preview loads both tracks first and never switches players or sources between them.</p>
+      <p className="mb-6 text-sm leading-6 text-[#AAA5C9]">Two short excerpts from the same songs, one audio stream. This preview prepares the end of song one and beginning of song two before playback. No player or source switch occurs between them.</p>
       <section className="rounded-2xl border border-nebula-violet/30 p-5">
         <p role="status" className="mb-4 text-sm leading-6">{message}</p>
         {tracks.length > 0 && <ol className="mb-4 list-decimal pl-5 text-sm leading-7">{tracks.map((title, i) => <li key={i}>{title}</li>)}</ol>}
