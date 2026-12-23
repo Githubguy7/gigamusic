@@ -33,16 +33,120 @@ const STALL_AFTER_MS = 12_000
 
 type PlaybackTrigger = 'selection' | 'ended' | 'resume' | 'foreground'
 
+// Opt-in, in-memory diagnostics for real-device testing. Never record URLs,
+// credentials, exception messages, or listening history outside this page.
+const DEBUG_LIMIT = 180
+const debugEntries: Array<Record<string, unknown>> = []
+const debugStartedAt = Date.now()
+
+function audioDebugEnabled() {
+  return new URLSearchParams(window.location.search).get('audioDebug') === '1'
+}
+
+function roundedTime(value: number) {
+  return Number.isFinite(value) ? Math.round(value * 10) / 10 : null
+}
+
 function logPlayback(audio: HTMLAudioElement, songId: string | undefined, event: string, errorName?: string) {
-  if (!errorName && new URLSearchParams(window.location.search).get('audioDebug') !== '1') return
+  const debug = audioDebugEnabled()
+  if (!errorName && !debug) return
+  const buffered: Array<[number | null, number | null]> = []
+  try {
+    for (let index = 0; index < Math.min(audio.buffered.length, 8); index++) {
+      buffered.push([roundedTime(audio.buffered.start(index)), roundedTime(audio.buffered.end(index))])
+    }
+  } catch { /* A changing media resource can invalidate a buffered range. */ }
   const details = {
+    secondsSincePageStart: roundedTime((Date.now() - debugStartedAt) / 1000),
     songId, event, errorName, visibility: document.visibilityState,
-    paused: audio.paused, ended: audio.ended, readyState: audio.readyState,
-    networkState: audio.networkState, mediaErrorCode: audio.error?.code,
-    position: Math.floor(audio.currentTime),
+    paused: audio.paused, ended: audio.ended, seeking: audio.seeking,
+    readyState: audio.readyState, networkState: audio.networkState,
+    mediaErrorCode: audio.error?.code,
+    position: roundedTime(audio.currentTime), duration: roundedTime(audio.duration),
+    buffered, muted: audio.muted, volume: audio.volume, playbackRate: audio.playbackRate,
+    mediaSession: 'mediaSession' in navigator ? navigator.mediaSession.playbackState : 'unsupported',
+  }
+  if (debug) {
+    debugEntries.push(details)
+    if (debugEntries.length > DEBUG_LIMIT) debugEntries.shift()
   }
   if (errorName) console.warn('[GigaMusic] Audio', details)
-  else console.info('[GigaMusic] Audio', details)
+  else if (event !== 'time sample') console.info('[GigaMusic] Audio', details)
+}
+
+function installAudioDiagnostics(audio: HTMLAudioElement, currentSongId: () => string | undefined) {
+  if (!audioDebugEnabled()) return () => {}
+  debugEntries.length = 0
+  let lastSampleAt = -Infinity
+  let sampledSong: string | undefined
+  const record = (event: Event) => logPlayback(audio, currentSongId(), event.type)
+  const sample = () => {
+    const song = currentSongId()
+    const now = Date.now()
+    // Sample more closely during the first few seconds of a new track, then
+    // use existing timeupdate events only. No extra timer or wake lock.
+    const interval = audio.currentTime < 12 ? 1000 : 10000
+    if (sampledSong === song && now - lastSampleAt < interval) return
+    sampledSong = song
+    lastSampleAt = now
+    logPlayback(audio, song, 'time sample')
+  }
+  const mediaEvents = [
+    'loadstart', 'emptied', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough',
+    'play', 'playing', 'pause', 'waiting', 'stalled', 'suspend', 'abort',
+    'error', 'ended', 'seeking', 'seeked', 'volumechange', 'ratechange',
+  ]
+  const documentEvents = ['visibilitychange', 'freeze', 'resume']
+  const windowEvents = ['pagehide', 'pageshow', 'online', 'offline']
+  for (const type of mediaEvents) audio.addEventListener(type, record)
+  for (const type of documentEvents) document.addEventListener(type, record)
+  for (const type of windowEvents) window.addEventListener(type, record)
+  audio.addEventListener('timeupdate', sample)
+
+  const panel = document.createElement('details')
+  panel.setAttribute('data-gigamusic-audio-debug', 'true')
+  panel.style.cssText = 'position:fixed;top:0.5rem;right:0.5rem;z-index:10000;max-width:min(94vw,32rem);color:#fff;background:#172033;border:1px solid #94a3b8;border-radius:8px;padding:8px;font:14px system-ui,sans-serif;'
+  const summary = document.createElement('summary')
+  summary.textContent = 'Playback diagnostics'
+  const copy = document.createElement('button')
+  copy.type = 'button'
+  copy.textContent = 'Copy playback report'
+  copy.style.cssText = 'display:block;margin:8px 0;padding:8px;border:1px solid #94a3b8;border-radius:4px;color:inherit;background:#29374c;'
+  const status = document.createElement('p')
+  status.setAttribute('role', 'status')
+  status.textContent = 'After a playback problem, unlock your phone and copy the report. Nothing is sent automatically.'
+  const output = document.createElement('textarea')
+  output.readOnly = true
+  output.setAttribute('aria-label', 'Playback report')
+  output.rows = 6
+  output.style.cssText = 'width:100%;box-sizing:border-box;background:#fff;color:#111;'
+  output.hidden = true
+  const copyReport = async () => {
+    logPlayback(audio, currentSongId(), 'report requested')
+    const report = ['GigaMusic Android diagnostics v1', ...debugEntries.map((entry) => JSON.stringify(entry))].join('\n')
+    output.value = report
+    output.hidden = false
+    try {
+      await navigator.clipboard.writeText(report)
+      status.textContent = 'Copied. Paste the report into the project chat.'
+    } catch {
+      output.focus()
+      output.select()
+      status.textContent = 'Select and copy the report below, then paste it into the project chat.'
+    }
+  }
+  copy.addEventListener('click', copyReport)
+  panel.append(summary, status, copy, output)
+  document.body.appendChild(panel)
+  logPlayback(audio, currentSongId(), 'diagnostics installed')
+  return () => {
+    for (const type of mediaEvents) audio.removeEventListener(type, record)
+    for (const type of documentEvents) document.removeEventListener(type, record)
+    for (const type of windowEvents) window.removeEventListener(type, record)
+    audio.removeEventListener('timeupdate', sample)
+    copy.removeEventListener('click', copyReport)
+    panel.remove()
+  }
 }
 
 export function AudioPlayerProvider({ children }: { children: ReactNode }) {
@@ -196,8 +300,10 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   }, [clearCount, clearStallWatch])
 
   const pausePlayback = useCallback(() => {
+    const audio = audioRef.current
+    if (audio) logPlayback(audio, currentSongRef.current?.id, 'explicit pause requested')
     cancelPlayback()
-    audioRef.current?.pause()
+    audio?.pause()
     setPlayingId(null)
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'
   }, [cancelPlayback])
@@ -272,6 +378,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     audio.style.display = 'none'
     document.body.appendChild(audio)
     audioRef.current = audio
+    const removeDiagnostics = installAudioDiagnostics(audio, () => currentSongRef.current?.id)
 
     const onBuffering = (event: Event) => {
       if (audio.paused || audio.ended) return
@@ -340,6 +447,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     audio.addEventListener('pause', onPause)
     audio.addEventListener('error', onError)
     return () => {
+      removeDiagnostics()
       cancelPlayback()
       audio.removeEventListener('waiting', onBuffering)
       audio.removeEventListener('stalled', onBuffering)
