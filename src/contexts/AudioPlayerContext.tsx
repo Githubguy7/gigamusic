@@ -38,10 +38,9 @@ type PlaybackTrigger = 'selection' | 'ended' | 'resume' | 'foreground'
 const DEBUG_LIMIT = 180
 const debugEntries: Array<Record<string, unknown>> = []
 const debugStartedAt = Date.now()
+const audioDebugEnabled = () => new URLSearchParams(window.location.search).get('audioDebug') === '1'
+const dualPlayerEnabled = () => new URLSearchParams(window.location.search).get('audioMode') === 'preload'
 
-function audioDebugEnabled() {
-  return new URLSearchParams(window.location.search).get('audioDebug') === '1'
-}
 
 function roundedTime(value: number) {
   return Number.isFinite(value) ? Math.round(value * 10) / 10 : null
@@ -59,6 +58,7 @@ function logPlayback(audio: HTMLAudioElement, songId: string | undefined, event:
   const details = {
     secondsSincePageStart: roundedTime((Date.now() - debugStartedAt) / 1000),
     songId, event, errorName, visibility: document.visibilityState,
+    playerSlot: audio.getAttribute('data-gigamusic-slot') ?? 'single',
     paused: audio.paused, ended: audio.ended, seeking: audio.seeking,
     readyState: audio.readyState, networkState: audio.networkState,
     mediaErrorCode: audio.error?.code,
@@ -74,13 +74,22 @@ function logPlayback(audio: HTMLAudioElement, songId: string | undefined, event:
   else if (event !== 'time sample') console.info('[GigaMusic] Audio', details)
 }
 
-function installAudioDiagnostics(audio: HTMLAudioElement, currentSongId: () => string | undefined) {
+function installAudioDiagnostics(players: HTMLAudioElement[], getAudio: () => HTMLAudioElement | null, currentSongId: () => string | undefined, preloadedSongId: () => string | undefined) {
   if (!audioDebugEnabled()) return () => {}
   debugEntries.length = 0
   let lastSampleAt = -Infinity
   let sampledSong: string | undefined
-  const record = (event: Event) => logPlayback(audio, currentSongId(), event.type)
-  const sample = () => {
+  const record = (event: Event) => {
+    const audio = getAudio()
+    if (audio && (!players.includes(event.currentTarget as HTMLAudioElement) || event.currentTarget === audio)) {
+      logPlayback(audio, currentSongId(), event.type)
+    } else if (players.includes(event.currentTarget as HTMLAudioElement) && ['canplay', 'suspend', 'error'].includes(event.type)) {
+      logPlayback(event.currentTarget as HTMLAudioElement, preloadedSongId(), 'spare ' + event.type)
+    }
+  }
+  const sample = (event: Event) => {
+    const audio = getAudio()
+    if (!audio || event.currentTarget !== audio) return
     const song = currentSongId()
     const now = Date.now()
     // Sample more closely during the first few seconds of a new track, then
@@ -98,10 +107,12 @@ function installAudioDiagnostics(audio: HTMLAudioElement, currentSongId: () => s
   ]
   const documentEvents = ['visibilitychange', 'freeze', 'resume']
   const windowEvents = ['pagehide', 'pageshow', 'online', 'offline']
-  for (const type of mediaEvents) audio.addEventListener(type, record)
+  for (const audio of players) {
+    for (const type of mediaEvents) audio.addEventListener(type, record)
+    audio.addEventListener('timeupdate', sample)
+  }
   for (const type of documentEvents) document.addEventListener(type, record)
   for (const type of windowEvents) window.addEventListener(type, record)
-  audio.addEventListener('timeupdate', sample)
 
   const panel = document.createElement('details')
   panel.setAttribute('data-gigamusic-audio-debug', 'true')
@@ -122,8 +133,9 @@ function installAudioDiagnostics(audio: HTMLAudioElement, currentSongId: () => s
   output.style.cssText = 'width:100%;box-sizing:border-box;background:#fff;color:#111;'
   output.hidden = true
   const copyReport = async () => {
-    logPlayback(audio, currentSongId(), 'report requested')
-    const report = ['GigaMusic Android diagnostics v1', ...debugEntries.map((entry) => JSON.stringify(entry))].join('\n')
+    const audio = getAudio()
+    if (audio) logPlayback(audio, currentSongId(), 'report requested')
+    const report = ['GigaMusic Android diagnostics v2 — ' + (players.length > 1 ? 'preloaded player' : 'single player'), ...debugEntries.map((entry) => JSON.stringify(entry))].join('\n')
     output.value = report
     output.hidden = false
     try {
@@ -138,12 +150,15 @@ function installAudioDiagnostics(audio: HTMLAudioElement, currentSongId: () => s
   copy.addEventListener('click', copyReport)
   panel.append(summary, status, copy, output)
   document.body.appendChild(panel)
-  logPlayback(audio, currentSongId(), 'diagnostics installed')
+  const audio = getAudio()
+  if (audio) logPlayback(audio, currentSongId(), 'diagnostics installed')
   return () => {
-    for (const type of mediaEvents) audio.removeEventListener(type, record)
+    for (const player of players) {
+      for (const type of mediaEvents) player.removeEventListener(type, record)
+      player.removeEventListener('timeupdate', sample)
+    }
     for (const type of documentEvents) document.removeEventListener(type, record)
     for (const type of windowEvents) window.removeEventListener(type, record)
-    audio.removeEventListener('timeupdate', sample)
     copy.removeEventListener('click', copyReport)
     panel.remove()
   }
@@ -151,6 +166,9 @@ function installAudioDiagnostics(audio: HTMLAudioElement, currentSongId: () => s
 
 export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const spareAudioRef = useRef<HTMLAudioElement | null>(null)
+  const preloadedSongIdRef = useRef<string | null>(null)
+  const dualModeRef = useRef(dualPlayerEnabled())
   const playlistRef = useRef<Song[]>([])
   const currentSongRef = useRef<Song | null>(null)
   const autoplayRef = useRef(true)
@@ -259,12 +277,31 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   }, [clearStallWatch, watchForStall])
 
   const startSong = useCallback((song: Song, trigger: PlaybackTrigger = 'selection') => {
-    const audio = audioRef.current
+    let audio = audioRef.current
     if (!audio) return
     clearCount()
     setPlayingId(null)
-    // Assigning src starts resource selection on the existing media element.
-    audio.src = getPublicAudioUrl(song.audio_storage_path)
+    const url = getPublicAudioUrl(song.audio_storage_path)
+    const spare = spareAudioRef.current
+    // Only use a warm, matching spare for a natural automatic transition. The
+    // former active element is already ended, so the handoff cannot overlap audio.
+    if (dualModeRef.current && (trigger === 'ended' || trigger === 'foreground') && audio.ended
+      && spare && spare.paused && !spare.error && !spare.ended && spare.readyState >= 2
+      && preloadedSongIdRef.current === song.id && spare.src === url) {
+      spare.volume = audio.volume
+      spare.muted = audio.muted
+      spareAudioRef.current = audio
+      audioRef.current = spare
+      audio = spare
+      preloadedSongIdRef.current = null
+      logPlayback(audio, song.id, 'preloaded player handoff')
+    } else {
+      if (dualModeRef.current && (trigger === 'ended' || trigger === 'foreground') && spare) {
+        logPlayback(spare, preloadedSongIdRef.current ?? undefined, 'preloaded handoff skipped')
+      }
+      preloadedSongIdRef.current = null
+      audio.src = url
+    }
     setCurrentTime(0)
     setDuration(song.duration_seconds ?? 0)
     setProgress(0)
@@ -340,6 +377,27 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     return id ? playlistRef.current.findIndex((song) => song.id === id) : -1
   }, [])
 
+  const preloadNext = useCallback(() => {
+    const spare = spareAudioRef.current
+    const active = audioRef.current
+    if (!dualModeRef.current || !spare || !active || spare === active || active.paused || active.ended
+      || !wantsPlaybackRef.current || !autoplayRef.current) return
+    const list = playlistRef.current
+    if (list.length < 2) return
+    const index = findCurrentIndex()
+    const next = list[index >= 0 && index < list.length - 1 ? index + 1 : 0]
+    if (!next || next.id === currentSongRef.current?.id) return
+    const url = getPublicAudioUrl(next.audio_storage_path)
+    if (preloadedSongIdRef.current === next.id && spare.src === url && !spare.error) return
+    // Resource selection and preload are browser hints; the spare is never played
+    // until it becomes the active player. Only one upcoming source is prepared.
+    spare.pause()
+    spare.preload = 'auto'
+    spare.src = url
+    preloadedSongIdRef.current = next.id
+    logPlayback(spare, next.id, 'preload next track requested')
+  }, [findCurrentIndex])
+
   const advanceTrack = useCallback((trigger: PlaybackTrigger) => {
     const list = playlistRef.current
     if (!list.length) return
@@ -370,102 +428,126 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     // Keep the media element attached to the document. Android/Chrome is more
     // likely to preserve an attached media session when the screen locks than
     // an Audio() object that only exists in JavaScript memory.
-    const audio = document.createElement('audio')
-    audio.preload = 'auto'
-    audio.volume = 0.7
-    audio.setAttribute('playsinline', '')
-    audio.setAttribute('data-gigamusic-player', 'true')
-    audio.style.display = 'none'
-    document.body.appendChild(audio)
-    audioRef.current = audio
-    const removeDiagnostics = installAudioDiagnostics(audio, () => currentSongRef.current?.id)
+    const createPlayer = (slot: string) => {
+      const audio = document.createElement('audio')
+      audio.preload = 'auto'
+      audio.volume = 0.7
+      audio.setAttribute('playsinline', '')
+      audio.setAttribute('data-gigamusic-player', 'true')
+      audio.setAttribute('data-gigamusic-slot', slot)
+      audio.style.display = 'none'
+      document.body.appendChild(audio)
+      return audio
+    }
+    const primary = createPlayer(dualModeRef.current ? 'A' : 'single')
+    const players = [primary]
+    audioRef.current = primary
+    if (dualModeRef.current) {
+      const spare = createPlayer('B')
+      players.push(spare)
+      spareAudioRef.current = spare
+      preloadedSongIdRef.current = null
+    }
+    const removeDiagnostics = installAudioDiagnostics(players, () => audioRef.current, () => currentSongRef.current?.id, () => preloadedSongIdRef.current ?? undefined)
 
-    const onBuffering = (event: Event) => {
-      if (audio.paused || audio.ended) return
-      logPlayback(audio, currentSongRef.current?.id, event.type)
-      watchForStall(audio)
-    }
-    const onPlaying = () => {
-      const song = currentSongRef.current
-      if (!song || audio.paused || audio.ended || audio.error || !wantsPlaybackRef.current) return
-      needsReloadRef.current = false
-      pendingBackgroundSongRef.current = null
-      setPlaybackError(null)
-      setPlayingId(song.id)
-      scheduleCount(song.id)
-      if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'
-      logPlayback(audio, song.id, 'playing')
-    }
+    const attachPlayerEvents = (audio: HTMLAudioElement) => {
+      const isActive = () => audioRef.current === audio
+      const onBuffering = (event: Event) => {
+        if (!isActive() || audio.paused || audio.ended) return
+        logPlayback(audio, currentSongRef.current?.id, event.type)
+        watchForStall(audio)
+      }
+      const onPlaying = () => {
+        if (!isActive()) return
+        const song = currentSongRef.current
+        if (!song || audio.paused || audio.ended || audio.error || !wantsPlaybackRef.current) return
+        needsReloadRef.current = false
+        pendingBackgroundSongRef.current = null
+        setPlaybackError(null)
+        setPlayingId(song.id)
+        scheduleCount(song.id)
+        if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'
+        logPlayback(audio, song.id, 'playing')
+        preloadNext()
+      }
 
-    const syncTime = () => {
-      if (stallSampleRef.current && audio.currentTime !== stallSampleRef.current.position) clearStallWatch()
-      const nextDuration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0
-      const nextTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0
-      setDuration(nextDuration)
-      setCurrentTime(nextTime)
-      setProgress(nextDuration > 0 ? nextTime / nextDuration : 0)
-    }
-    const onEnded = () => {
-      if (!audio.ended) return
-      logPlayback(audio, currentSongRef.current?.id, 'ended')
-      clearStallWatch()
-      syncTime()
-      if (wantsPlaybackRef.current && autoplayRef.current && playlistRef.current.length > 1) {
-        playNextRef.current('ended')
-      } else {
+      const syncTime = () => {
+        if (!isActive()) return
+        if (stallSampleRef.current && audio.currentTime !== stallSampleRef.current.position) clearStallWatch()
+        const nextDuration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0
+        const nextTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0
+        setDuration(nextDuration)
+        setCurrentTime(nextTime)
+        setProgress(nextDuration > 0 ? nextTime / nextDuration : 0)
+      }
+      const onEnded = () => {
+        if (!isActive() || !audio.ended) return
+        logPlayback(audio, currentSongRef.current?.id, 'ended')
+        clearStallWatch()
+        syncTime()
+        if (wantsPlaybackRef.current && autoplayRef.current && playlistRef.current.length > 1) {
+          playNextRef.current('ended')
+        } else {
+          setPlayingId(null)
+          if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'
+        }
+      }
+      const onPause = () => {
+        if (!isActive() || !audio.paused || audio.ended) return
         setPlayingId(null)
+        clearCount()
         if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'
+        logPlayback(audio, currentSongRef.current?.id, 'paused')
+      }
+      const onError = () => {
+        if (!isActive() || !audio.error) return
+        clearCount()
+        clearStallWatch()
+        needsReloadRef.current = true
+        pendingBackgroundSongRef.current = null
+        setPlayingId(null)
+        setPlaybackError('This song could not be loaded. Tap Play or Resume to try again.')
+        if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'
+        logPlayback(audio, currentSongRef.current?.id, 'media error', 'MediaError')
+      }
+
+      audio.addEventListener('waiting', onBuffering)
+      audio.addEventListener('stalled', onBuffering)
+      audio.addEventListener('playing', onPlaying)
+      audio.addEventListener('loadedmetadata', syncTime)
+      audio.addEventListener('durationchange', syncTime)
+      audio.addEventListener('timeupdate', syncTime)
+      audio.addEventListener('seeked', syncTime)
+      audio.addEventListener('ended', onEnded)
+      audio.addEventListener('pause', onPause)
+      audio.addEventListener('error', onError)
+      return () => {
+        audio.removeEventListener('waiting', onBuffering)
+        audio.removeEventListener('stalled', onBuffering)
+        audio.removeEventListener('playing', onPlaying)
+        audio.removeEventListener('loadedmetadata', syncTime)
+        audio.removeEventListener('durationchange', syncTime)
+        audio.removeEventListener('timeupdate', syncTime)
+        audio.removeEventListener('seeked', syncTime)
+        audio.removeEventListener('ended', onEnded)
+        audio.removeEventListener('pause', onPause)
+        audio.removeEventListener('error', onError)
+        audio.pause()
+        audio.removeAttribute('src')
+        audio.load()
+        audio.remove()
       }
     }
-    const onPause = () => {
-      if (!audio.paused || audio.ended) return
-      setPlayingId(null)
-      clearCount()
-      if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'
-      logPlayback(audio, currentSongRef.current?.id, 'paused')
-    }
-    const onError = () => {
-      if (!audio.error) return
-      clearCount()
-      clearStallWatch()
-      needsReloadRef.current = true
-      pendingBackgroundSongRef.current = null
-      setPlayingId(null)
-      setPlaybackError('This song could not be loaded. Tap Play or Resume to try again.')
-      if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'
-      logPlayback(audio, currentSongRef.current?.id, 'media error', 'MediaError')
-    }
-
-    audio.addEventListener('waiting', onBuffering)
-    audio.addEventListener('stalled', onBuffering)
-    audio.addEventListener('playing', onPlaying)
-    audio.addEventListener('loadedmetadata', syncTime)
-    audio.addEventListener('durationchange', syncTime)
-    audio.addEventListener('timeupdate', syncTime)
-    audio.addEventListener('seeked', syncTime)
-    audio.addEventListener('ended', onEnded)
-    audio.addEventListener('pause', onPause)
-    audio.addEventListener('error', onError)
+    const removers = players.map(attachPlayerEvents)
     return () => {
       removeDiagnostics()
       cancelPlayback()
-      audio.removeEventListener('waiting', onBuffering)
-      audio.removeEventListener('stalled', onBuffering)
-      audio.removeEventListener('playing', onPlaying)
-      audio.removeEventListener('loadedmetadata', syncTime)
-      audio.removeEventListener('durationchange', syncTime)
-      audio.removeEventListener('timeupdate', syncTime)
-      audio.removeEventListener('seeked', syncTime)
-      audio.removeEventListener('ended', onEnded)
-      audio.removeEventListener('pause', onPause)
-      audio.removeEventListener('error', onError)
-      audio.pause()
-      audio.removeAttribute('src')
-      audio.load()
-      audio.remove()
       audioRef.current = null
+      spareAudioRef.current = null
+      preloadedSongIdRef.current = null
+      for (const remove of removers) remove()
     }
-  }, [cancelPlayback, clearCount, clearStallWatch, scheduleCount, watchForStall])
+  }, [cancelPlayback, clearCount, clearStallWatch, preloadNext, scheduleCount, watchForStall])
 
   const toggle = useCallback((song: Song) => {
     const audio = audioRef.current
@@ -508,7 +590,8 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
 
   const setPlaylist = useCallback((songs: Song[]) => {
     playlistRef.current = songs
-  }, [])
+    preloadNext()
+  }, [preloadNext])
 
   useEffect(() => {
     if (!('mediaSession' in navigator)) return
@@ -523,13 +606,15 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     }
     const updatePosition = () => {
       if (!navigator.mediaSession.setPositionState) return
-      const duration = audio.duration
+      const active = audioRef.current
+      if (!active) return
+      const duration = active.duration
       if (!Number.isFinite(duration) || duration <= 0) return
       try {
         navigator.mediaSession.setPositionState({
           duration,
-          playbackRate: audio.playbackRate,
-          position: Math.max(0, Math.min(duration, audio.currentTime)),
+          playbackRate: active.playbackRate,
+          position: Math.max(0, Math.min(duration, active.currentTime)),
         })
       } catch { /* Browser does not support this state */ }
     }
@@ -541,8 +626,8 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     const handlers: Array<[MediaSessionAction, MediaSessionActionHandler | null]> = [
       ['play', safePlay], ['pause', pausePlayback],
       ['previoustrack', playPrevious], ['nexttrack', playNext],
-      ['seekbackward', (d) => seek(audio.currentTime - (d.seekOffset || 10))],
-      ['seekforward', (d) => seek(audio.currentTime + (d.seekOffset || 10))],
+      ['seekbackward', (d) => seek((audioRef.current?.currentTime ?? 0) - (d.seekOffset || 10))],
+      ['seekforward', (d) => seek((audioRef.current?.currentTime ?? 0) + (d.seekOffset || 10))],
       ['seekto', (d) => { if (d.seekTime != null) seek(d.seekTime) }],
     ]
     for (const [action, handler] of handlers) {
@@ -562,11 +647,13 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     autoplayRef.current = enabled
     if (!enabled) pendingBackgroundSongRef.current = null
     setAutoplayState(enabled)
-  }, [])
+    if (enabled) preloadNext()
+  }, [preloadNext])
 
   const setVolume = useCallback((nextVolume: number) => {
     const clamped = Math.max(0, Math.min(1, nextVolume))
     if (audioRef.current) audioRef.current.volume = clamped
+    if (spareAudioRef.current) spareAudioRef.current.volume = clamped
     setVolumeState(clamped)
   }, [])
 
