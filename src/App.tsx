@@ -10,8 +10,12 @@ import { Login } from '@/pages/Login'
 import { ResetPassword } from '@/pages/ResetPassword'
 import { Upload } from '@/pages/Upload'
 import { Admin } from '@/pages/Admin'
+import { ContinuousPlaybackTest, ContinuousFullPlaybackTest } from '@/pages/ContinuousPlaybackTest'
 
 function App() {
+  // Explicit opt-in test only; normal site/player remains unchanged.
+  if (new URLSearchParams(window.location.search).get('audioMode') === 'continuous-full') return <ContinuousFullPlaybackTest />
+  if (new URLSearchParams(window.location.search).get('audioMode') === 'continuous') return <ContinuousPlaybackTest />
   return (
     <AuthProvider>
       <AudioPlayerProvider>
