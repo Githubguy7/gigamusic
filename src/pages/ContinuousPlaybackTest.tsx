@@ -99,7 +99,7 @@ function id3End(bytes: Uint8Array) {
   return end
 }
 
-function clipMp3(input: ArrayBuffer, direction: 'head' | 'tail', seconds: number) {
+function scanMp3(input: ArrayBuffer) {
   const bytes = new Uint8Array(input)
   const minimum = id3End(bytes)
   let begin = -1
@@ -127,6 +127,11 @@ function clipMp3(input: ArrayBuffer, direction: 'head' | 'tail', seconds: number
     offset += frame.length
     duration += frame.seconds
   }
+  return { bytes, frames, duration }
+}
+
+function clipMp3(input: ArrayBuffer, direction: 'head' | 'tail', seconds: number) {
+  const { bytes, frames, duration } = scanMp3(input)
   if (duration < seconds) throw new Error('MP3 is too short for the requested test clip')
   let start = 0
   let finish = frames.length
@@ -318,6 +323,329 @@ export function ContinuousPlaybackTest() {
         {ready && <button type="button" onClick={startNearBoundary} className="mb-4 w-full rounded-lg bg-aurora-teal/15 px-4 py-3 font-semibold text-aurora-teal">Play 25 seconds before transition</button>}
         <audio ref={audioRef} controls={ready} preload="auto" className="w-full" aria-label="Continuous test audio" />
         {ready && <p className="mt-2 text-xs text-[#AAA5C9]">Second song begins at {Math.floor(boundary / 60)}:{String(Math.floor(boundary % 60)).padStart(2, '0')} on the combined progress bar. Keep the screen locked through the transition.</p>}
+      </section>
+      <button type="button" onClick={() => void copy()} className="mt-5 w-full rounded-lg border border-nebula-violet/30 px-4 py-3 text-sm">Copy playback report</button>
+      {report && <textarea readOnly value={report} aria-label="Playback report" rows={6} className="mt-3 w-full rounded bg-white p-2 text-xs text-black" />}
+    </main>
+  )
+}
+
+
+// Full-length, predownloaded queue experiment. Two known-compatible recordings
+// are repeated (A, B, A, B) to exercise three natural transitions without a
+// network dependency or changing the audio element/source. This is NOT the
+// production player; seeks outside the retained range are intentionally absent.
+const FULL_CHUNK_SECONDS = 8
+const FULL_AHEAD_SECONDS = 48
+const FULL_HISTORY_SECONDS = 12
+const FULL_DOWNLOAD_LIMIT = 24 * 1024 * 1024
+
+type FullChunk = { offset: number; length: number; seconds: number }
+type FullTrack = { data: ArrayBuffer; chunks: FullChunk[]; format: Mp3Frame; duration: number; title: string; id: string }
+type FullEntry = { track: FullTrack; start: number; end: number }
+
+function indexFullMp3(input: ArrayBuffer, title: string, id: string): FullTrack {
+  const { frames, duration } = scanMp3(input)
+  if (!frames.length || duration < 20) throw new Error('Test recording is too short')
+  const chunks: FullChunk[] = []
+  let start = 0
+  let seconds = 0
+  for (let i = 0; i < frames.length; i++) {
+    seconds += frames[i].seconds
+    if (seconds >= FULL_CHUNK_SECONDS || i === frames.length - 1) {
+      chunks.push({ offset: frames[start].offset, length: frames[i].offset + frames[i].length - frames[start].offset, seconds })
+      start = i + 1
+      seconds = 0
+    }
+  }
+  return { data: input, chunks, format: frames[0], duration, title, id }
+}
+
+function buildFullQueue(a: FullTrack, b: FullTrack): FullEntry[] {
+  if (!sameMp3Config(a.format, b.format)) throw new Error('Test recordings use different MP3 formats')
+  if (a.data.byteLength + b.data.byteLength > FULL_DOWNLOAD_LIMIT) throw new Error('Combined downloads exceed the test memory limit')
+  let end = 0
+  return [a, b, a, b].map(track => {
+    const start = end
+    end += track.duration
+    return { track, start, end }
+  })
+}
+
+function fullTrackAt(queue: FullEntry[], time: number) {
+  const i = queue.findIndex(entry => time < entry.end)
+  return i < 0 ? Math.max(0, queue.length - 1) : i
+}
+
+type FullSourceState = {
+  source: MediaSource
+  sb: SourceBuffer
+  queue: FullEntry[]
+  entry: number
+  chunk: number
+  end: number
+  running: boolean
+  finished: boolean
+  failed: boolean
+  abort: AbortController
+}
+
+// A single serial append pump, driven by real media progress rather than
+// timers. No fetches, source replacement, or play() at natural boundaries.
+async function fillFullBuffer(state: FullSourceState, audio: HTMLAudioElement, log: (event: string, extra?: Record<string, unknown>) => void) {
+  if (state.running || state.finished || state.failed || state.abort.signal.aborted) return
+  state.running = true
+  const { sb, source, queue } = state
+  const signal = state.abort.signal
+  const update = (action: () => void) => waitForEvent(sb, 'updateend', ['error', 'abort'], signal, action)
+  const prune = async (history: number) => {
+    const cutoff = Math.max(0, audio.currentTime - history)
+    if (sb.buffered.length && cutoff > sb.buffered.start(0) + (history === FULL_HISTORY_SECONDS ? 8 : 4)) {
+      await update(() => sb.remove(0, cutoff))
+      log('played buffer pruned', { cutoff: round(cutoff) })
+      return true
+    }
+    return false
+  }
+  try {
+    await prune(FULL_HISTORY_SECONDS)
+    while (!signal.aborted && state.entry < queue.length) {
+      if (state.end - audio.currentTime >= FULL_AHEAD_SECONDS) break
+      if (source.readyState !== 'open') throw new Error('Continuous media source closed unexpectedly')
+      const entry = queue[state.entry]
+      const part = entry.track.chunks[state.chunk]
+      try {
+        await update(() => sb.appendBuffer(new Uint8Array(entry.track.data, part.offset, part.length)))
+      } catch (error) {
+        if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError') throw error
+        log('buffer quota reached', { ahead: round(state.end - audio.currentTime) })
+        if (await prune(4)) {
+          try { await update(() => sb.appendBuffer(new Uint8Array(entry.track.data, part.offset, part.length))) }
+          catch (retryError) {
+            if (!(retryError instanceof DOMException) || retryError.name !== 'QuotaExceededError' || state.end - audio.currentTime < 10) throw retryError
+            break // Allow playback to free more space. Next timeupdate retries.
+          }
+        } else if (state.end - audio.currentTime >= 10) {
+          break
+        } else throw error
+      }
+      const oldEnd = state.end
+      state.end = bufferedEnd(sb.buffered)
+      if (state.end <= oldEnd) throw new Error('MP3 append did not extend the audio timeline')
+      let contiguous = false
+      for (let i = 0; i < sb.buffered.length; i++) {
+        if (sb.buffered.start(i) <= audio.currentTime + 0.12 && sb.buffered.end(i) >= state.end - 0.12) {
+          contiguous = true
+          break
+        }
+      }
+      if (!contiguous) throw new Error('Gap detected in continuous audio timeline')
+      state.chunk++
+      if (state.chunk === entry.track.chunks.length) {
+        // Use observed decoded boundary, not the catalogue duration.
+        const delta = state.end - entry.end
+        entry.end = state.end
+        for (let j = state.entry + 1; j < queue.length; j++) {
+          queue[j].start += delta
+          queue[j].end += delta
+        }
+        log('full song appended', { index: state.entry + 1, songId: entry.track.id, boundary: round(state.end) })
+        state.entry++
+        state.chunk = 0
+      }
+    }
+    if (!signal.aborted && state.entry === queue.length) {
+      source.endOfStream()
+      state.finished = true
+      log('all four full songs appended')
+    }
+  } catch (error) {
+    if (!signal.aborted) {
+      state.failed = true
+      throw error
+    }
+  } finally { state.running = false }
+}
+
+export function ContinuousFullPlaybackTest() {
+  const audioRef = useRef<HTMLAudioElement | null>(null)
+  const sessionRef = useRef<FullSourceState | null>(null)
+  const abortRef = useRef<AbortController | null>(null)
+  const urlRef = useRef<string | null>(null)
+  const logs = useRef<Array<Record<string, unknown>>>([])
+  const started = useRef(Date.now())
+  const lastIndex = useRef(0)
+  const lastSample = useRef(-Infinity)
+  const [busy, setBusy] = useState(false)
+  const [ready, setReady] = useState(false)
+  const [playing, setPlaying] = useState(false)
+  const [message, setMessage] = useState('Prepare the four-song test. Both recordings download before playback.')
+  const [titles, setTitles] = useState<string[]>([])
+  const [index, setIndex] = useState(0)
+  const [position, setPosition] = useState(0)
+  const [length, setLength] = useState(0)
+  const [report, setReport] = useState('')
+
+  function log(event: string, extra: Record<string, unknown> = {}) {
+    const audio = audioRef.current
+    if (!audio) return
+    const state = sessionRef.current
+    const buffered: Array<[number | null, number | null]> = []
+    try {
+      for (let i = 0; i < Math.min(8, audio.buffered.length); i++) buffered.push([round(audio.buffered.start(i)), round(audio.buffered.end(i))])
+    } catch { /* media range changed */ }
+    logs.current.push({ secondsSincePageStart: round((Date.now() - started.current) / 1000), event,
+      visibility: document.visibilityState, position: round(audio.currentTime), readyState: audio.readyState,
+      networkState: audio.networkState, paused: audio.paused, ended: audio.ended, muted: audio.muted, volume: audio.volume,
+      mediaErrorCode: audio.error?.code, buffered, sourceState: state?.source.readyState ?? 'none', ...extra })
+    if (logs.current.length > 300) logs.current.shift()
+  }
+
+  function dispose() {
+    abortRef.current?.abort()
+    abortRef.current = null
+    sessionRef.current = null
+    const audio = audioRef.current
+    if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load() }
+    if (urlRef.current) URL.revokeObjectURL(urlRef.current)
+    urlRef.current = null
+  }
+
+  async function pump() {
+    const state = sessionRef.current
+    const audio = audioRef.current
+    if (!state || !audio) return
+    try { await fillFullBuffer(state, audio, log) }
+    catch (error) {
+      if (state !== sessionRef.current || state.abort.signal.aborted) return
+      log('rolling buffer failed', { errorName: error instanceof Error ? error.name : 'Unknown' })
+      audio.pause()
+      setReady(false)
+      setMessage(error instanceof Error ? error.message : 'Continuous playback failed')
+    }
+  }
+
+  useEffect(() => {
+    const audio = audioRef.current
+    if (!audio) return
+    const onEvent = (event: Event) => {
+      log(event.type)
+      if (event.type === 'playing') setPlaying(true)
+      if (event.type === 'pause' || event.type === 'ended' || event.type === 'error') setPlaying(false)
+      if (event.type === 'ended') setMessage('Four full songs completed. Copy the report and tell us which transitions were audible.')
+      if (event.type === 'error') { setReady(false); setMessage('Audio error. Copy the report before restarting.') }
+      if (event.type === 'waiting') void pump()
+    }
+    const onTime = () => {
+      const state = sessionRef.current
+      if (!state) return
+      const i = fullTrackAt(state.queue, audio.currentTime)
+      const entry = state.queue[i]
+      setIndex(i)
+      setPosition(Math.max(0, audio.currentTime - entry.start))
+      setLength(entry.end - entry.start)
+      if (i !== lastIndex.current) {
+        log('natural song boundary crossed', { index: i + 1, songId: entry.track.id, boundary: round(entry.start) })
+        lastIndex.current = i
+      }
+      if (Date.now() - lastSample.current >= 15000) { lastSample.current = Date.now(); log('time sample', { index: i + 1 }) }
+      if (!audio.paused) void pump()
+    }
+    const onVisibility = () => { log('visibilitychange'); if (!audio.paused) void pump() }
+    const events = ['loadstart', 'loadedmetadata', 'canplay', 'play', 'playing', 'pause', 'waiting', 'stalled', 'ended', 'error', 'seeking', 'seeked', 'emptied', 'volumechange']
+    for (const event of events) audio.addEventListener(event, onEvent)
+    audio.addEventListener('timeupdate', onTime)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      for (const event of events) audio.removeEventListener(event, onEvent)
+      audio.removeEventListener('timeupdate', onTime)
+      document.removeEventListener('visibilitychange', onVisibility)
+      dispose()
+    }
+    // All event callbacks read current refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  async function prepare() {
+    const audio = audioRef.current
+    if (!audio || busy) return
+    dispose()
+    const controller = new AbortController()
+    abortRef.current = controller
+    const signal = controller.signal
+    setBusy(true); setReady(false); setPlaying(false); setTitles([]); setReport(''); setIndex(0); setPosition(0); setLength(0)
+    logs.current = []; started.current = Date.now(); lastIndex.current = 0; lastSample.current = -Infinity
+    try {
+      if (typeof MediaSource === 'undefined' || !MediaSource.isTypeSupported(MIME)) throw new Error('This browser does not support continuous MP3 streaming')
+      setMessage('Downloading both full recordings before playback…')
+      const songs = await Promise.all(TEST_IDS.map(id => fetchSong(id)))
+      if (signal.aborted) return
+      if (songs.some(song => !song || !/\.mp3$/i.test(song.audio_storage_path))) throw new Error('Both test recordings must be available as MP3 files')
+      const a = songs[0]!, b = songs[1]!
+      const first = indexFullMp3(await readMp3(getPublicAudioUrl(a.audio_storage_path), signal), a.title, a.id)
+      if (signal.aborted) return
+      const second = indexFullMp3(await readMp3(getPublicAudioUrl(b.audio_storage_path), signal), b.title, b.id)
+      if (signal.aborted) return
+      const queue = buildFullQueue(first, second)
+      log('both recordings fully downloaded', { bytes: first.data.byteLength + second.data.byteLength, seconds: round(queue[3].end) })
+      setTitles(queue.map(entry => entry.track.title))
+      setLength(first.duration)
+      setMessage('Preparing the first playback buffer…')
+      const source = new MediaSource()
+      const objectUrl = URL.createObjectURL(source)
+      urlRef.current = objectUrl
+      await waitForEvent(source, 'sourceopen', ['sourceclose'], signal, () => { audio.src = objectUrl; audio.load() })
+      const sb = source.addSourceBuffer(MIME)
+      sb.mode = 'sequence'
+      const state: FullSourceState = { source, sb, queue, entry: 0, chunk: 0, end: 0, running: false, finished: false, failed: false, abort: controller }
+      sessionRef.current = state
+      await fillFullBuffer(state, audio, log)
+      if (signal.aborted) return
+      if (state.end < 10) throw new Error('Not enough audio buffered to start the full test')
+      setReady(true)
+      setMessage('Ready. Tap Play from beginning, lock the phone, and listen through three changes of song.')
+      log('full queue ready', { ahead: round(state.end) })
+    } catch (error) {
+      if (!signal.aborted) {
+        log('preparation failed', { errorName: error instanceof Error ? error.name : 'Unknown' })
+        setMessage(error instanceof Error ? error.message : 'Preparation failed')
+        dispose()
+        setBusy(false)
+      }
+    } finally { if (!signal.aborted) setBusy(false) }
+  }
+
+  function toggle() {
+    const audio = audioRef.current
+    if (!audio || !ready || audio.ended) return
+    if (!audio.paused) { audio.pause(); return }
+    log('explicit play requested')
+    audio.play().then(() => log('explicit play resolved')).catch(error => {
+      log('explicit play rejected', { errorName: error instanceof Error ? error.name : 'Unknown' })
+      setMessage('Browser blocked playback. Tap Play again.')
+    })
+  }
+
+  async function copy() {
+    log('report requested')
+    const text = ['GigaMusic Android diagnostics v5 — full tracks, predownloaded rolling continuous MP3', ...logs.current.map(entry => JSON.stringify(entry))].join('\n')
+    setReport(text)
+    try { await navigator.clipboard.writeText(text); setMessage('Report copied. Paste it into the project chat.') }
+    catch { setMessage('Copy the report from the text box below.') }
+  }
+
+  const time = (s: number) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0')
+  return (
+    <main className="mx-auto max-w-xl p-6 pt-12 text-[#F3F1FF]">
+      <p className="font-mono text-sm text-aurora-teal">GigaMusic.org · v5 test</p>
+      <h1 className="my-3 font-display text-3xl font-bold">Full-song continuous audio</h1>
+      <p className="mb-6 text-sm leading-6 text-[#AAA5C9]">Two original full recordings repeat in the order A, B, A, B. Both download before play; one audio source remains open across all three transitions. This diagnostic intentionally omits visualizer, track skipping and lock-screen metadata changes.</p>
+      <section className="rounded-2xl border border-nebula-violet/30 p-5">
+        <p role="status" className="mb-4 text-sm leading-6">{message}</p>
+        {titles.length > 0 && <ol className="mb-4 list-decimal pl-5 text-sm leading-7">{titles.map((title, i) => <li key={i} className={i === index && ready ? 'text-aurora-teal font-semibold' : ''}>{title}</li>)}</ol>}
+        {!ready && <button type="button" disabled={busy} onClick={() => void prepare()} className="w-full rounded-lg bg-aurora-teal/15 px-4 py-3 font-semibold text-aurora-teal disabled:opacity-50">{busy ? 'Preparing audio…' : 'Prepare four full songs'}</button>}
+        {ready && <><p className="mb-3 text-sm">Song {index + 1} of 4 · {time(position)} / {time(length)}</p><progress value={Math.min(position, length || 1)} max={length || 1} className="mb-3 w-full" aria-label="Current song progress"/><button type="button" onClick={toggle} className="mb-3 w-full rounded-lg bg-aurora-teal/15 px-4 py-3 font-semibold text-aurora-teal">{playing ? 'Pause' : position > 0 || index > 0 ? 'Resume' : 'Play from beginning'}</button><button type="button" onClick={() => { dispose(); setReady(false); setPlaying(false); setMessage('Stopped. Copy the report or prepare again.') }} className="w-full rounded-lg border border-nebula-violet/30 px-4 py-2 text-sm">Stop test</button></>}
+        <audio ref={audioRef} preload="auto" aria-label="Continuous full-song test audio" />
       </section>
       <button type="button" onClick={() => void copy()} className="mt-5 w-full rounded-lg border border-nebula-violet/30 px-4 py-3 text-sm">Copy playback report</button>
       {report && <textarea readOnly value={report} aria-label="Playback report" rows={6} className="mt-3 w-full rounded bg-white p-2 text-xs text-black" />}
