@@ -2,10 +2,12 @@ import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { ArrowLeft } from 'lucide-react'
 import { SongCard } from '@/components/SongCard'
+import { useAudioPlayer } from '@/contexts/AudioPlayerContext'
 import { fetchAlbum, fetchAlbumSongs } from '@/lib/queries'
 import type { Album as AlbumType, SongWithAlbum } from '@/types'
 
 export function Album() {
+  const { setPlaylist } = useAudioPlayer()
   const { id } = useParams<{ id: string }>()
   const [album, setAlbum] = useState<AlbumType | null | undefined>(undefined)
   const [songs, setSongs] = useState<SongWithAlbum[] | null>(null)
@@ -17,9 +19,10 @@ export function Album() {
       .then(([a, s]) => {
         setAlbum(a)
         setSongs(s)
+        setPlaylist(s)
       })
       .catch((e: Error) => setError(e.message))
-  }, [id])
+  }, [id, setPlaylist])
 
   return (
     <>
